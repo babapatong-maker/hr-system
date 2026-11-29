@@ -9263,8 +9263,8 @@ function CleaningCheckoutIncompleteModal({ status, onClose, onOpenCleaning }) {
 
 // ─── ห้องที่ได้คะแนนเวรพื้นที่สูงสุดประจำสัปดาห์ (แสดงทุกวันจันทร์ บนสุดในกรอบลงเวลา) ─────────────────
 // รวมผลการตรวจของสัปดาห์ก่อน (จ.–ศ.) อัตโนมัติจากฐานข้อมูล ไม่เขียนอะไรลงฐานข้อมูล
-// สูตรเดียวกับแท็บ "สรุปผลและอันดับ" ในหน้าเวรพื้นที่: ร้อยละ = คะแนนรวม ÷ คะแนนเต็มรวม ของทุกครั้งที่ตรวจห้องนั้น
-// (เท่ากับคะแนนเฉลี่ยต่อครั้งเมื่อเต็ม 20 ทุกครั้ง) · ไม่นับผลการตรวจของครูทดลองระบบ · คะแนนเท่ากันแสดงร่วมกัน
+// สูตรเดียวกับแท็บ "สรุปผลและอันดับ" ในหน้าเวรพื้นที่: คะแนนรวมทั้งสัปดาห์ (เต็ม 100) = คะแนนรวม ÷ คะแนนเต็มรวม × 100 ของทุกครั้งที่ตรวจห้องนั้น
+// (รวมผลการตรวจของครูและผู้บริหารทุกคน จ.–ศ. ไม่นับครูทดลองระบบ) · คะแนนเท่ากันแสดงร่วมกัน
 const cleaningWinnerCache = new Map();
 function cleaningWinnerPreviewOn() {
   try { return new URLSearchParams(window.location.search).has("cleaningWinnerPreview"); } catch { return false; }
@@ -9338,7 +9338,6 @@ function WeeklyCleaningWinnerBanner({ compact = false, always = false }) {
   const { show, isMonday, result } = useWeeklyCleaningWinner(always);
   if (!show || !result || result.empty || !result.winners?.length) return null;
   const tie = result.winners.length > 1;
-  const fmt = n => (Number.isInteger(n) ? String(n) : n.toFixed(2));
   return (
     <div role="status" style={{ background: "linear-gradient(135deg, #fef9c3, #fde68a)", border: "3px solid #d97706", borderRadius: "16px", padding: compact ? "0.8rem 0.9rem" : "1rem 1.2rem", marginBottom: "1rem", color: "#713f12", textAlign: "center", boxShadow: "0 10px 26px rgba(217,119,6,0.22)" }}>
       <div style={{ fontSize: compact ? "1.1rem" : "1.3rem", fontWeight: 900, lineHeight: 1.35 }}>
@@ -9350,7 +9349,7 @@ function WeeklyCleaningWinnerBanner({ compact = false, always = false }) {
           <div key={row.id} style={{ background: "#fffbeb", border: "2px solid #f59e0b", borderRadius: "12px", padding: "0.45rem 0.7rem" }}>
             <div style={{ fontSize: compact ? "1.35rem" : "1.6rem", fontWeight: 900, color: "#92400e" }}>🥇 {cleaningRoomShortName(row)}</div>
             <div style={{ fontSize: "0.78rem", color: "#78350f" }}>{row.name}</div>
-            <div style={{ fontSize: "0.95rem", fontWeight: 800, color: "#065f46", marginTop: "0.15rem" }}>เฉลี่ย {fmt(row.average)}/{fmt(row.avgMax)} คะแนน ({row.percent.toFixed(1)}%) · ตรวจ {row.count} ครั้ง</div>
+            <div style={{ fontSize: "0.95rem", fontWeight: 800, color: "#065f46", marginTop: "0.15rem" }}>คะแนนรวมทั้งสัปดาห์ {row.percent.toFixed(1)}/100 · ตรวจ {row.count} ครั้ง</div>
           </div>
         ))}
       </div>

@@ -7306,6 +7306,20 @@ async function loadEval2Store(currentUser) {
   return store;
 }
 
+// PostgREST/Supabase ส่งคืนได้หน้าละไม่เกิน 1000 แถว แม้จะใส่ limit สูงกว่านั้น
+// ถ้ายอดลงเวลาในระยะที่ดึงเกิน 1000 แถว แถวที่หลุดจะถูกนับเป็น "ไม่ลงเวลาเข้า" ผิด
+async function fetchAllSupabaseRows(makeQuery, pageSize = 1000) {
+  const all = [];
+  for (let from = 0; from < 100000; from += pageSize) {
+    const { data, error } = await makeQuery().range(from, from + pageSize - 1);
+    if (error) throw new Error(error.message);
+    const rows = data || [];
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+  }
+  return all;
+}
+
 function loadEval2Sources(range) {
   return cached(`eval2-sources:${range?.start}:${range?.end}`, 600000, () => loadEval2SourcesRaw(range));
 }
@@ -7317,9 +7331,7 @@ async function loadEval2SourcesRaw(range) {
   const lastWeek = weekPeriodKey(mondayOf(range.end));
   const [attendance, leaves, plans, rolls] = await Promise.all([
     safe("ลงเวลา", async () => {
-      const { data, error } = await supabase.from("attendance").select("id, employee_id, check_in, work_activity, training_location, training_start_date, training_end_date").gte("check_in", `${shiftDateKey(range.start, -60)}T00:00:00+07:00`).lte("check_in", `${range.end}T23:59:59+07:00`).limit(20000);
-      if (error) throw new Error(error.message);
-      return data || [];
+      return await fetchAllSupabaseRows(() => supabase.from("attendance").select("id, employee_id, check_in, work_activity, training_location, training_start_date, training_end_date").gte("check_in", `${shiftDateKey(range.start, -60)}T00:00:00+07:00`).lte("check_in", `${range.end}T23:59:59+07:00`).order("id", { ascending: true }));
     }),
     safe("การลา", async () => {
       const { data, error } = await supabase.from("leaves").select("employee_id, start_date, end_date, status, duration_type").eq("status", "approved").lte("start_date", range.end);

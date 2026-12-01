@@ -719,7 +719,17 @@ function checkLate(checkInTime, workStart, grace = 0) {
   return { late: false, early: false, minutes: 0 };
 }
 
-function checkEarly(checkOutTime, workEnd) {
+// ยกเว้นนับกลับก่อน รายคนตามช่วงวันที่ (เวลาไทย): ไม่ขึ้นป้าย/ไม่นับในสถิติและรายงาน เฉพาะคนและวันที่ที่ระบุ
+const EARLY_LEAVE_WAIVERS = [
+  { employee_id: "cbc74e9d-3da5-46ea-b1cc-3af551c28671", from: "2026-11-30", to: "2026-12-04", note: "จุฑารัตน์ แสงโสด — เวรรถทั้งสัปดาห์ ต้องลงเวลากลับบ้านก่อน ผู้บริหารสั่งไม่นับกลับก่อน จนถึงศุกร์ 4 ธ.ค. 2569" },
+];
+function isEarlyLeaveWaived(employeeId, checkOutTime) {
+  if (!employeeId || !checkOutTime) return false;
+  const date = getDateKey(checkOutTime);
+  return EARLY_LEAVE_WAIVERS.some(w => String(w.employee_id) === String(employeeId) && date >= w.from && date <= w.to);
+}
+
+function checkEarly(checkOutTime, workEnd, employeeId) {
   if (!checkOutTime || !workEnd) return null;
   if (isBangkokWeekend(checkOutTime)) return { late: false, early: false, minutes: 0, weekend: true };
   const co = new Date(checkOutTime);
@@ -729,6 +739,7 @@ function checkEarly(checkOutTime, workEnd) {
   const coMinutes = coH * 60 + coM;
   const weMinutes = wh * 60 + wm;
   if (coMinutes < weMinutes) {
+    if (isEarlyLeaveWaived(employeeId, checkOutTime)) return { early: false, onTime: true, late: false, minutes: 0, waived: true };
     return { early: true, onTime: false, late: false, minutes: weMinutes - coMinutes };
   }
   if (coMinutes > weMinutes) {
@@ -1564,7 +1575,7 @@ function AttendanceModal({ onClose, onCheckin, employees, currentUser, settings,
         const l = checkLate(a.check_in, wsOf(a.employee_id, settings?.work_start), settings?.late_grace_minutes);
         if (l?.late) late++;
         if (a.check_out) {
-          const e = checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end));
+          const e = checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end), a.employee_id);
           if (e?.early) early++;
         }
       });
@@ -1719,7 +1730,7 @@ function AttendanceModal({ onClose, onCheckin, employees, currentUser, settings,
       else if (info?.early) quoteType = "early";
       else quoteType = "onTime";
     } else {
-      info = checkEarly(now.toISOString(), weOf(selectedEmp, settings?.work_end));
+      info = checkEarly(now.toISOString(), weOf(selectedEmp, settings?.work_end), selectedEmp);
       if (info?.early) quoteType = "leaveEarly";
       else if (info?.late) quoteType = "stayLate";
       else quoteType = "onTimeLeave";
@@ -2225,7 +2236,7 @@ function AttendancePage({ employees, activityLog, currentUser, settings, onRefre
               ) : filtered.map((row, i) => {
                 const hours = row.check_out ? ((new Date(row.check_out) - new Date(row.check_in)) / 3600000).toFixed(1) : null;
                 const lateInfo = checkLate(row.check_in, wsOf(row.employee_id, settings?.work_start), settings?.late_grace_minutes);
-                const earlyInfo = row.check_out ? checkEarly(row.check_out, weOf(row.employee_id, settings?.work_end)) : null;
+                const earlyInfo = row.check_out ? checkEarly(row.check_out, weOf(row.employee_id, settings?.work_end), row.employee_id) : null;
                 const isTraining = row.work_activity === "training";
                 return (
                   <tr key={row.id} style={{ borderBottom: "1px solid #f8fafc", background: i % 2 === 0 ? "#fff" : "#fafafa" }}>
@@ -2470,8 +2481,8 @@ function ReportPage({ employees, attendance, leaves, outings, settings }) {
     const attDays = attendance.filter(a => a.employee_id === emp.id && inMonth(a.check_in));
     const lateCount = attDays.filter(a => checkLate(a.check_in, wsOf(a.employee_id, settings?.work_start))?.late).length;
     const earlyArrival = attDays.filter(a => checkLate(a.check_in, wsOf(a.employee_id, settings?.work_start))?.early).length;
-    const earlyDeparture = attDays.filter(a => a.check_out && checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end))?.early).length;
-    const overtime = attDays.filter(a => a.check_out && checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end))?.late).length;
+    const earlyDeparture = attDays.filter(a => a.check_out && checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end), a.employee_id)?.early).length;
+    const overtime = attDays.filter(a => a.check_out && checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end), a.employee_id)?.late).length;
     const leaveHours = leaves.filter(l => l.employee_id === emp.id && l.status === "approved" && inMonth(l.start_date)).reduce((s, l) => s + (l.hours || 8), 0);
     const outingCount = outings.filter(o => o.employee_id === emp.id && inMonth(o.out_time)).length;
     const totalHours = attDays.reduce((s, a) => s + (a.check_out ? (new Date(a.check_out) - new Date(a.check_in)) / 3600000 : 0), 0);
@@ -2486,7 +2497,7 @@ function ReportPage({ employees, attendance, leaves, outings, settings }) {
     const firstRow = rows[0];
     const lastRowWithCheckOut = [...rows].reverse().find(row => row.check_out);
     const lateInfo = firstRow ? checkLate(firstRow.check_in, wsOf(firstRow.employee_id, settings?.work_start)) : null;
-    const earlyInfo = lastRowWithCheckOut ? checkEarly(lastRowWithCheckOut.check_out, weOf(lastRowWithCheckOut.employee_id, settings?.work_end)) : null;
+    const earlyInfo = lastRowWithCheckOut ? checkEarly(lastRowWithCheckOut.check_out, weOf(lastRowWithCheckOut.employee_id, settings?.work_end), lastRowWithCheckOut.employee_id) : null;
     const lateMinutes = lateInfo?.late ? lateInfo.minutes : 0;
     const earlyMinutes = earlyInfo?.early ? earlyInfo.minutes : 0;
     const totalHours = rows.reduce((sum, row) => sum + (row.check_out ? (new Date(row.check_out) - new Date(row.check_in)) / 3600000 : 0), 0);
@@ -2528,7 +2539,7 @@ function ReportPage({ employees, attendance, leaves, outings, settings }) {
       csv += csvRow(["พนักงาน", "แผนก", "วันที่", "เวลาเข้า", "เวลาออก", "รวม(ชม.)", "สถานะเข้า", "สถานะกลับ"]);
       attendanceRows.forEach(a => {
         const li = checkLate(a.check_in, wsOf(a.employee_id, settings?.work_start));
-        const ei = a.check_out ? checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end)) : null;
+        const ei = a.check_out ? checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end), a.employee_id) : null;
         const hours = a.check_out ? ((new Date(a.check_out) - new Date(a.check_in)) / 3600000).toFixed(1) : "-";
         csv += csvRow([
           a.employees?.name || "-",
@@ -2545,7 +2556,7 @@ function ReportPage({ employees, attendance, leaves, outings, settings }) {
       csv = csvRow(["พนักงาน", "วันที่", "เข้างาน", "กลับบ้าน", "รวม(ชม.)", "สถานะเข้า", "สถานะกลับ"]);
       attendanceRows.forEach(a => {
         const li = checkLate(a.check_in, wsOf(a.employee_id, settings?.work_start));
-        const ei = a.check_out ? checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end)) : null;
+        const ei = a.check_out ? checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end), a.employee_id) : null;
         const hours = a.check_out ? ((new Date(a.check_out) - new Date(a.check_in)) / 3600000).toFixed(1) : "-";
         csv += csvRow([a.employees?.name || "-", fmtDate(a.check_in), fmtTime(a.check_in), a.check_out ? fmtTime(a.check_out) : "-", hours, li?.late ? "สาย " + li.minutes + " น." : li?.early ? "เข้าก่อน " + li.minutes + " น." : "ตรงเวลา", ei ? (ei.early ? "ก่อน " + ei.minutes + " น." : ei.late ? "ช้า " + ei.minutes + " น." : "ตรงเวลา") : "-"]);
       });
@@ -2569,7 +2580,7 @@ function ReportPage({ employees, attendance, leaves, outings, settings }) {
     } else if (reportType === "earlyLeave") {
       csv = csvRow(["พนักงาน", "วันที่", "เวลากลับ", "กลับก่อน(นาที)"]);
       attendanceRows.filter(a => a.check_out).forEach(a => {
-        const ei = checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end));
+        const ei = checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end), a.employee_id);
         if (ei?.early) csv += csvRow([a.employees?.name || "-", fmtDate(a.check_in), fmtTime(a.check_out), ei.minutes]);
       });
     } else if (reportType === "leave") {
@@ -2707,7 +2718,7 @@ function ReportPage({ employees, attendance, leaves, outings, settings }) {
                 <tbody>
                   {attendance.filter(a => inMonth(a.check_in) && (!empFilter || a.employee_id === empFilter)).map((a, i) => {
                     const li = checkLate(a.check_in, wsOf(a.employee_id, settings?.work_start));
-                    const ei = a.check_out ? checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end)) : null;
+                    const ei = a.check_out ? checkEarly(a.check_out, weOf(a.employee_id, settings?.work_end), a.employee_id) : null;
                     const hours = a.check_out ? ((new Date(a.check_out) - new Date(a.check_in)) / 3600000).toFixed(1) : "-";
                     return (
                       <tr key={a.id} style={{ borderBottom: "1px solid #f8fafc", background: i % 2 === 0 ? "#fff" : "#fafafa" }}>
@@ -13221,7 +13232,7 @@ export default function HRApp() {
     { label: "รออนุมัติลา", value: pendingLeaves, icon: Umbrella, color: "#d97706", bg: "#fef3c7", trend: pendingLeaves > 0 ? "ต้องดำเนินการ" : "ไม่มี" },
   ] : (() => {
     const myLateInfo = myAttToday ? checkLate(myAttToday.check_in, wsOf(myAttToday.employee_id, settings?.work_start), settings?.late_grace_minutes) : null;
-    const myEarlyInfo = myAttToday?.check_out ? checkEarly(myAttToday.check_out, weOf(myAttToday.employee_id, settings?.work_end)) : null;
+    const myEarlyInfo = myAttToday?.check_out ? checkEarly(myAttToday.check_out, weOf(myAttToday.employee_id, settings?.work_end), myAttToday.employee_id) : null;
     return [
       {
         label: "วันนี้",

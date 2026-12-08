@@ -1231,6 +1231,65 @@ const ATTENDANCE_COLUMNS = "id, employee_id, check_in, check_out, duty, work_act
 const LEAVE_LIST_COLUMNS = "id, employee_id, leave_type, duration_type, start_date, end_date, start_time, end_time, hours, reason, substitute_id, substitute_note, status, created_at";
 const LAZY_LEAVE_DOCUMENT = "lazy:leave-document";
 
+// ─── ผู้อนุมัติ/ไม่อนุมัติใบลา (approved_by, approved_by_id, approved_at) ───
+// คอลัมน์ใหม่ (ดู supabase_migration_leave_approver.sql) — ถ้ายังไม่ได้รัน SQL บนฐานข้อมูล
+// ระบบจะถอยไปใช้แบบเดิม (เปลี่ยนแค่ status) เพื่อให้เว็บใช้งานได้ตามปกติ
+const LEAVE_APPROVER_COLUMNS = "approved_by, approved_by_id, approved_at";
+let leaveApproverColumnsMissing = false;
+function isMissingLeaveApproverColumn(error) {
+  if (!error) return false;
+  const text = `${error.code || ""} ${error.message || ""} ${error.details || ""} ${error.hint || ""}`;
+  return /(42703|PGRST204)/.test(text) && /approved_(by|by_id|at)/.test(text);
+}
+async function selectLeavesWithApprover(build) {
+  if (!leaveApproverColumnsMissing) {
+    const res = await build(`${LEAVE_LIST_COLUMNS}, ${LEAVE_APPROVER_COLUMNS}`);
+    if (!isMissingLeaveApproverColumn(res.error)) return res;
+    leaveApproverColumnsMissing = true;
+  }
+  return build(LEAVE_LIST_COLUMNS);
+}
+async function updateLeaveDecision(id, status, approver) {
+  if (!leaveApproverColumnsMissing) {
+    const patch = {
+      status,
+      approved_by: approver?.name || null,
+      approved_by_id: approver?.id || null,
+      approved_at: new Date().toISOString(),
+    };
+    const res = await supabase.from("leaves").update(patch).eq("id", id);
+    if (!isMissingLeaveApproverColumn(res.error)) return res;
+    leaveApproverColumnsMissing = true;
+  }
+  return supabase.from("leaves").update({ status }).eq("id", id);
+}
+// Supabase ส่ง timestamptz มาเป็น +00:00; ถ้าไม่มีโซนเวลาให้ถือว่าเป็น UTC
+function parseDbTimestamp(value) {
+  if (!value) return null;
+  const text = String(value);
+  const d = new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(text) ? text : `${text}Z`);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function fmtLeaveDecisionTime(value) {
+  const d = parseDbTimestamp(value);
+  if (!d) return "";
+  const date = d.toLocaleDateString("th-TH", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Bangkok" });
+  const time = d.toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Asia/Bangkok" });
+  return `${date} ${time}`;
+}
+function LeaveDecisionNote({ row, style }) {
+  if (!row || (row.status !== "approved" && row.status !== "rejected")) return null;
+  const verb = row.status === "approved" ? "อนุมัติโดย" : "ไม่อนุมัติโดย";
+  const color = row.status === "approved" ? "#15803d" : "#b91c1c";
+  const when = fmtLeaveDecisionTime(row.approved_at);
+  const base = { fontSize: "0.7rem", marginTop: "0.25rem", lineHeight: 1.35, whiteSpace: "nowrap", ...style };
+  if (row.approved_by) {
+    return <div style={{ ...base, color, fontWeight: 600 }} title={when ? `${verb} ${row.approved_by} เมื่อ ${when} น.` : undefined}>{verb} {row.approved_by}{when ? ` · ${when}` : ""}</div>;
+  }
+  if (leaveApproverColumnsMissing) return null;
+  return <div style={{ ...base, color: "#94a3b8" }}>ไม่ทราบผู้อนุมัติ (ก่อนมีระบบบันทึก)</div>;
+}
+
 // รูปเอกสารลาที่เก็บเป็น base64 ในแถว: โหลดเฉพาะตอนกดดู
 async function openLeaveDocument(row) {
   const url = row?.document_url;
@@ -2300,11 +2359,11 @@ function AttendancePage({ employees, activityLog, currentUser, settings, onRefre
   );
 }
 
-function LeavePage({ employees, leaves, currentUser, onRefresh }) {
+function LeavePage({ employees, leaves, currentUser, approverUser, onRefresh }) {
   const [showModal, setShowModal] = useState(false);
   const filtered = hasAdminRights(currentUser) ? leaves : leaves.filter(l => l.employee_id === currentUser?.id);
 
-  const updateStatus = async (id, status) => { await supabase.from("leaves").update({ status }).eq("id", id); onRefresh(); };
+  const updateStatus = async (id, status) => { await updateLeaveDecision(id, status, approverUser || currentUser); onRefresh(); };
   const handleDelete = async (id) => { if (!window.confirm("ลบรายการนี้?")) return; await supabase.from("leaves").delete().eq("id", id); onRefresh(); };
 
   const stsBadge = (s) => {
@@ -2377,7 +2436,10 @@ function LeavePage({ employees, leaves, currentUser, onRefresh }) {
                         </a>
                       ) : <span style={{ color: "#94a3b8", fontSize: "0.78rem" }}>—</span>}
                   </td>
-                  <td style={{ padding: "0.65rem 0.75rem" }}>{stsBadge(row.status)}</td>
+                  <td style={{ padding: "0.65rem 0.75rem" }}>
+                    {stsBadge(row.status)}
+                    <LeaveDecisionNote row={row} />
+                  </td>
                   <td style={{ padding: "0.65rem 0.75rem" }}>
                     <div style={{ display: "flex", gap: "0.3rem" }}>
                       {hasAdminRights(currentUser) && row.status === "pending" && (
@@ -2846,6 +2908,7 @@ function ReportPage({ employees, attendance, leaves, outings, settings }) {
                           color: l.status === "approved" ? "#16a34a" : l.status === "rejected" ? "#dc2626" : "#d97706",
                           fontSize: "0.72rem", fontWeight: 700, padding: "0.2rem 0.6rem", borderRadius: "20px"
                         }}>{l.status === "approved" ? "อนุมัติ" : l.status === "rejected" ? "ไม่อนุมัติ" : "รออนุมัติ"}</span>
+                        <LeaveDecisionNote row={l} />
                       </td>
                     </tr>
                   ))}
@@ -8524,6 +8587,7 @@ function ExecutiveDashboard({ employees, leaves, settings, currentUser, onOpenEv
   const todayLeaves = leaveOn(today);
   const upcoming = (leaves || []).filter(row => row.status === "approved" && row.start_date > today && row.start_date <= shiftDateKey(today, 30)).sort((a, b) => a.start_date.localeCompare(b.start_date));
   const pending = (leaves || []).filter(row => row.status === "pending");
+  const recentDecided = (leaves || []).filter(row => row.status === "approved" || row.status === "rejected").slice().sort((a, b) => String(b.approved_at || b.created_at || "").localeCompare(String(a.approved_at || a.created_at || ""))).slice(0, 5);
   const leaveLine = row => `${row.employees?.name || people.find(emp => String(emp.id) === String(row.employee_id))?.name || "-"} · ${row.leave_type || "ลา"} · ${formatThaiDateKey(row.start_date)}${row.end_date && row.end_date !== row.start_date ? ` – ${formatThaiDateKey(row.end_date)}` : ""}`;
 
   // แผน
@@ -8625,6 +8689,18 @@ function ExecutiveDashboard({ employees, leaves, settings, currentUser, onOpenEv
                 )}
               </div>
             ))}
+            <div>
+              <div style={{ fontWeight: 800, fontSize: "0.83rem", color: "#2B0A10", marginBottom: "0.2rem" }}>อนุมัติ/ไม่อนุมัติล่าสุด ({recentDecided.length})</div>
+              {recentDecided.length === 0 ? <div style={{ fontSize: "0.8rem", color: "#94a3b8" }}>ไม่มี</div> : (
+                <div style={{ display: "grid" }}>{recentDecided.map(row => (
+                  <div key={row.id} style={{ ...line, display: "block" }}>
+                    {leaveLine(row)}
+                    <span style={{ marginLeft: "0.4rem", fontSize: "0.72rem", fontWeight: 700, color: row.status === "approved" ? "#16a34a" : "#dc2626" }}>{row.status === "approved" ? "อนุมัติ" : "ไม่อนุมัติ"}</span>
+                    <LeaveDecisionNote row={row} style={{ whiteSpace: "normal" }} />
+                  </div>
+                ))}</div>
+              )}
+            </div>
           </div>
         </ExecSection>
 
@@ -13181,7 +13257,7 @@ export default function HRApp() {
     if (att) setActivityLog(att);
     // ไม่ดึง document_url ที่เป็นรูป base64 มาทั้งก้อน (ใหญ่มาก) ดึงเฉพาะลิงก์ http สั้น ๆ ส่วนรูป base64 โหลดตอนกดดู
     const [{ data: lvs }, { data: lvDocs }, { data: lvInline }] = await Promise.all([
-      supabase.from("leaves").select(`${LEAVE_LIST_COLUMNS}, employees!leaves_employee_id_fkey(name, department), substitute:employees!leaves_substitute_id_fkey(name)`).order("created_at", { ascending: false }),
+      selectLeavesWithApprover(cols => supabase.from("leaves").select(`${cols}, employees!leaves_employee_id_fkey(name, department), substitute:employees!leaves_substitute_id_fkey(name)`).order("created_at", { ascending: false })),
       supabase.from("leaves").select("id, document_url").or("document_url.like.http*,document_url.like.sb:*"),
       supabase.from("leaves").select("id").like("document_url", "data:%"),
     ]);
@@ -13525,10 +13601,10 @@ export default function HRApp() {
                                     {l.reason && <div style={{ fontSize: "0.72rem", color: "#475569", marginTop: "0.25rem", fontStyle: "italic" }}>"{l.reason.slice(0, 50)}{l.reason.length > 50 ? "..." : ""}"</div>}
                                   </div>
                                   <div style={{ display: "flex", gap: "0.3rem" }}>
-                                    <button onClick={async () => { await supabase.from("leaves").update({ status: "approved" }).eq("id", l.id); fetchData(); }} style={{ background: "#dcfce7", border: "none", borderRadius: "8px", padding: "0.4rem 0.6rem", cursor: "pointer", color: "#16a34a", display: "flex", alignItems: "center", gap: "0.25rem", fontFamily: "inherit", fontSize: "0.75rem", fontWeight: 700 }}>
+                                    <button onClick={async () => { await updateLeaveDecision(l.id, "approved", currentUser); fetchData(); }} style={{ background: "#dcfce7", border: "none", borderRadius: "8px", padding: "0.4rem 0.6rem", cursor: "pointer", color: "#16a34a", display: "flex", alignItems: "center", gap: "0.25rem", fontFamily: "inherit", fontSize: "0.75rem", fontWeight: 700 }}>
                                       <CheckCircle size={14} /> อนุมัติ
                                     </button>
-                                    <button onClick={async () => { await supabase.from("leaves").update({ status: "rejected" }).eq("id", l.id); fetchData(); }} style={{ background: "#fef2f2", border: "none", borderRadius: "8px", padding: "0.4rem 0.6rem", cursor: "pointer", color: "#dc2626", display: "flex", alignItems: "center", gap: "0.25rem", fontFamily: "inherit", fontSize: "0.75rem", fontWeight: 700 }}>
+                                    <button onClick={async () => { await updateLeaveDecision(l.id, "rejected", currentUser); fetchData(); }} style={{ background: "#fef2f2", border: "none", borderRadius: "8px", padding: "0.4rem 0.6rem", cursor: "pointer", color: "#dc2626", display: "flex", alignItems: "center", gap: "0.25rem", fontFamily: "inherit", fontSize: "0.75rem", fontWeight: 700 }}>
                                       <XCircle size={14} /> ปฏิเสธ
                                     </button>
                                   </div>
@@ -13658,7 +13734,7 @@ export default function HRApp() {
               )}
               {activePage === "employee" && <EmployeePage employees={employees} currentUser={currentUser} onRefresh={fetchData} />}
               {activePage === "attendance" && <AttendancePage employees={employees} activityLog={activityLog} currentUser={actingUser} settings={settings} onRefresh={fetchData} onOpenAcademic={() => setActivePage("academic")} onOpenCleaning={openCleaningFor} onTryCheckOut={openCheckOut} onCleaningIncomplete={showCleaningIncompleteNotice} cleaningStatus={cleaningStatus} refreshCleaningStatus={refreshCleaningStatus} />}
-              {activePage === "leave" && <LeavePage employees={employees} leaves={leaves} currentUser={actingUser} onRefresh={fetchData} />}
+              {activePage === "leave" && <LeavePage employees={employees} leaves={leaves} currentUser={actingUser} approverUser={currentUser} onRefresh={fetchData} />}
               {activePage === "outing" && <OutingPage employees={employees} outings={outings} currentUser={actingUser} onRefresh={fetchData} />}
               {activePage === "finance" && isSalaryOwner(currentUser) && isSalaryOwner(actingUser) && <FinancePortal employees={employees} attendance={activityLog} leaves={leaves} settings={settings} />}
               {activePage === "report" && <ReportPage employees={employees} attendance={activityLog} leaves={leaves} outings={outings} settings={settings} />}

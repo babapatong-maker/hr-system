@@ -37,8 +37,8 @@ function PreviewBanner() {
 const SCHOOL_LAT = 15.596741;
 const SCHOOL_LNG = 100.652199;
 const GEOFENCE_RADIUS = 200;
-// ยกเว้นล็อก GPS (ลงเวลาเข้า/ออกได้จากทุกที่ หรือแม้หาตำแหน่งไม่ได้): ศักดิ์ศิริ มีสมสืบ คนเดียว
-const GPS_EXEMPT_IDS = new Set(["1c21605d-3404-4424-a640-d2eb25361c19"]);
+// ยกเว้นล็อก GPS (ลงเวลาเข้า/ออกได้จากทุกที่ หรือแม้หาตำแหน่งไม่ได้): ศักดิ์ศิริ มีสมสืบ, อันธิกา มีสมสืบ (ธุรการ)
+const GPS_EXEMPT_IDS = new Set(["1c21605d-3404-4424-a640-d2eb25361c19", "e5cbb8ef-0984-4e32-920b-7042847b2ff4"]);
 const isGpsExempt = (employeeId) => GPS_EXEMPT_IDS.has(String(employeeId || ""));
 const DEFAULT_DUTY_RATES = {
   "ไม่มีเวร": 0,
@@ -1728,9 +1728,10 @@ function AttendanceModal({ onClose, onCheckin, employees, currentUser, settings,
       }
       const attendancePayload = {
         employee_id: selectedEmp,
-        latitude: coords?.lat,
-        longitude: coords?.lng,
-        distance_from_school: distance,
+        // ไม่มีพิกัด (เช่น ถูกยกเว้น GPS และหาตำแหน่งไม่ได้) = บันทึกเป็น null ไม่ใช่ไม่ส่งค่า
+        latitude: coords?.lat ?? null,
+        longitude: coords?.lng ?? null,
+        distance_from_school: distance ?? null,
         duty,
         work_activity: workActivity,
         training_location: workActivity === "training" ? trainingLocation.trim() : null,

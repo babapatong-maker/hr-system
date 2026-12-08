@@ -2169,7 +2169,7 @@ function PostNoteMissingWarning({ currentUser, onOpenAcademic }) {
             const d = String(period.teach_date || "").slice(0, 10);
             if (period.free || isOffsitePeriod(period) || !periodHasDetail(period) || d < start || d > end) return;
             const dow = new Date(`${d}T12:00:00+07:00`).getDay();
-            if (dow === 0 || dow === 6 || POST_NOTE_WAIVED_DATES.includes(d)) return;
+            if (dow === 0 || dow === 6 || POST_NOTE_WAIVED_DATES.includes(d) || EVAL_BUILTIN_HOLIDAYS.includes(d)) return;
             if (!postNoteHasData(period.post_note)) out.push({ date: d, no: period.period_no, subject: period.subject });
           });
         });
@@ -7086,6 +7086,10 @@ const EVAL_CATEGORIES = [
 const evalPointOptions = key => EVAL_CATEGORIES.find(item => item.key === key)?.options || EVAL_POINT_OPTIONS;
 // วันที่ยังไม่เริ่มสอนจริง ไม่หักคะแนนบันทึกหลังสอน
 const POST_NOTE_WAIVED_DATES = ["2026-11-02"];
+// วันหยุดราชการที่กำหนดไว้ในโค้ด: ไม่หักคะแนนอัตโนมัติทุกหมวดของวันนั้น (ไม่ลงเวลา/สาย/เช็คชื่อ/บันทึกหลังสอน)
+// รวมกับวันหยุดที่ตั้งไว้ในหน้าตั้งค่าหักคะแนนเสมอ (ลบออกจากหน้าตั้งค่าไม่ได้)
+// 7 ธ.ค. 2569 = หยุดชดเชยวันพ่อ · 10 ธ.ค. 2569 = วันรัฐธรรมนูญ
+const EVAL_BUILTIN_HOLIDAYS = ["2026-12-07", "2026-12-10"];
 const EVAL_AUTO_RULES = [
   { key: "late_checkin", label: "ลงเวลาสาย", points: 0.5 },
   { key: "no_checkin", label: "ไม่ลงเวลาเข้า (วันทำงาน ไม่นับวันลาที่อนุมัติ)", points: 1 },
@@ -7099,7 +7103,7 @@ const EVAL_AUTO_RULES = [
 function defaultEval2Settings(workStart) {
   const rules = {};
   EVAL_AUTO_RULES.forEach(rule => { rules[rule.key] = { on: true, points: rule.points }; });
-  return { kind: "deduct_settings", work_start: String(workStart || "08:00").slice(0, 5), rules, holidays: [], ranges: {}, updated_at: "" };
+  return { kind: "deduct_settings", work_start: String(workStart || "08:00").slice(0, 5), rules, holidays: [...EVAL_BUILTIN_HOLIDAYS], ranges: {}, updated_at: "" };
 }
 
 function cleanEval2Settings(raw, workStart) {
@@ -7117,7 +7121,7 @@ function cleanEval2Settings(raw, workStart) {
     kind: "deduct_settings",
     work_start: /^\d{2}:\d{2}/.test(raw.work_start || "") ? raw.work_start.slice(0, 5) : base.work_start,
     rules,
-    holidays: Array.isArray(raw.holidays) ? raw.holidays.filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)).slice(0, 200) : [],
+    holidays: [...new Set([...EVAL_BUILTIN_HOLIDAYS, ...(Array.isArray(raw.holidays) ? raw.holidays.filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)).slice(0, 200) : [])])],
     ranges: raw.ranges && typeof raw.ranges === "object" ? raw.ranges : {},
     updated_at: String(raw.updated_at || ""),
     row_id: raw.row_id ?? null,
@@ -7452,7 +7456,7 @@ function computeAutoEntries(teacherId, sources, range, settings) {
     });
   }
   taught.forEach(period => {
-    if (!postNoteHasData(period.post_note) && !POST_NOTE_WAIVED_DATES.includes(String(period.teach_date || "").slice(0, 10))) add("post_missing", period.teach_date, `ไม่มีบันทึกหลังสอน วันที่ ${formatThaiDateKey(period.teach_date)} คาบที่ ${period.period_no}${period.subject ? ` (${period.subject})` : ""}`);
+    if (!postNoteHasData(period.post_note) && !POST_NOTE_WAIVED_DATES.includes(String(period.teach_date || "").slice(0, 10)) && !(settings.holidays || []).includes(String(period.teach_date || "").slice(0, 10))) add("post_missing", period.teach_date, `ไม่มีบันทึกหลังสอน วันที่ ${formatThaiDateKey(period.teach_date)} คาบที่ ${period.period_no}${period.subject ? ` (${period.subject})` : ""}`);
   });
   // เช็คชื่อนักเรียน: เฉพาะครูที่มีรายชื่อนักเรียน
   const rollRow = sources.rolls.find(row => String(row.employee_id) === id);
@@ -9031,7 +9035,7 @@ async function fetchCleaningCheckoutStatus(user) {
       if (parsed.kind === "deduct_settings" && (!latestSettings || String(parsed.updated_at || "") > String(latestSettings.updated_at || ""))) latestSettings = parsed;
     } catch { /* ignore */ }
   });
-  const holidays = new Set(Array.isArray(latestSettings?.holidays) ? latestSettings.holidays : []);
+  const holidays = new Set([...EVAL_BUILTIN_HOLIDAYS, ...(Array.isArray(latestSettings?.holidays) ? latestSettings.holidays : [])]);
   const leaves = leaveRes.data || [];
   const attByDate = new Map();
   (attRes.data || []).forEach(row => {

@@ -7451,14 +7451,21 @@ function exemptKgPlanEntries(emp, entries) {
   if (!kg && !waived.size) return entries;
   return (entries || []).filter(entry => !(entry?.type === "deduct" && KG_PLAN_EXEMPT_KEYS.has(entry.category) && (kg || waived.has(entry.date))));
 }
-// วันเสาร์เรียนชดเชย: ครูที่ลงเวลาเข้า (ไม่นับแบบไปอบรม ซึ่งได้คะแนนไปอบรมอยู่แล้ว) ได้ "เสียสละเวลาให้กับโรงเรียน" +1 ต่อวัน
+// วันเสาร์เรียนชดเชย: ครูที่ลงเวลาเข้า (รวมแบบไปอบรม ได้ทั้ง +1 ไปอบรม และ +1 เสียสละ) ได้ "เสียสละเวลาให้กับโรงเรียน" +1 ต่อวัน
 // ไม่บวกซ้ำถ้าผู้บริหารกรอก "เสียสละ" ของครูคนนั้นในวันเดียวกันไว้แล้ว (manualEntries)
-function makeupSaturdayCredits(attendanceRows, manualEntries, range, today) {
+// ไม่บวกเสียสละอัตโนมัติของวันเสาร์เรียนชดเชย (รายคนรายวัน): ผู้บริหารกรอกเองไว้แล้วแต่ใช้วันที่อื่น
+// { employee_id, date: วันเสาร์เรียนชดเชย (YYYY-MM-DD), note }
+const MAKEUP_SACRIFICE_SKIPS = [
+  { employee_id: "c5306809-307e-47ae-bce1-42c2a9b38f1d", date: "2026-11-21", note: "เรณู เล็กดี — กรอกเสียสละเองไว้แล้ว (ลงวันที่ 23 พ.ย. ระบุว่ามาทำงานวันเสาร์ 21 พย) ไม่บวกซ้ำ" },
+];
+function makeupSaturdayCredits(attendanceRows, manualEntries, range, today, employeeId) {
+  const skipped = new Set(MAKEUP_SACRIFICE_SKIPS.filter(w => String(w.employee_id) === String(employeeId)).map(w => w.date));
   const manualDates = new Set((manualEntries || []).filter(entry => entry?.category === "sacrifice" && entry.type === "add").map(entry => entry.date));
   const credited = new Map();
   (attendanceRows || []).forEach(row => {
-    if (!row.check_in || row.work_activity === "training") return;
+    if (!row.check_in) return; // ลงเวลาแบบไปอบรมในวันเสาร์ชดเชย ก็ได้เสียสละ +1 ด้วย (นอกจาก +1 ไปอบรม)
     const key = getDateKey(row.check_in);
+    if (skipped.has(key)) return;
     if (!MAKEUP_SATURDAY_DATES.includes(key) || key < range.start || key > range.end || key > today) return;
     if (!credited.has(key)) credited.set(key, { date: key, manual: manualDates.has(key), row });
   });
@@ -7492,7 +7499,7 @@ function computeAutoEntries(teacherId, sources, range, settings, manualEntries) 
     const key = getDateKey(row.check_in);
     if (!firstCheckIn.has(key) || row.check_in < firstCheckIn.get(key)) firstCheckIn.set(key, row.check_in);
   });
-  makeupSaturdayCredits(sources.attendance.filter(row => String(row.employee_id) === id), manualEntries, range, today).forEach(item => {
+  makeupSaturdayCredits(sources.attendance.filter(row => String(row.employee_id) === id), manualEntries, range, today, id).forEach(item => {
     if (item.manual) return;
     entries.push({ id: `auto-sacrifice-makeup-${item.date}`, auto: true, date: item.date, type: "add", points: 1, category: "sacrifice", reason: `เสียสละเวลาให้กับโรงเรียน (มาเรียนชดเชยวันเสาร์ ${formatThaiDateKey(item.date)}) · ลงเวลา ${fmtTime(item.row.check_in)}` });
   });
@@ -8486,8 +8493,11 @@ function ExecHolidayAttendance({ employees, currentUser, onOpenEval }) {
     const key = getDateKey(row.check_in);
     const rowKey = `${row.employee_id}|${key}`;
     if (manualSacrifice.has(rowKey)) creditNote.set(row.id, "✓ ให้คะแนนเสียสละแล้ว");
-    else if (MAKEUP_SATURDAY_DATES.includes(key) && row.work_activity !== "training") {
-      const firstId = shown.find(other => String(other.employee_id) === String(row.employee_id) && getDateKey(other.check_in) === key && other.work_activity !== "training")?.id;
+    else if (MAKEUP_SATURDAY_DATES.includes(key) && MAKEUP_SACRIFICE_SKIPS.some(w => String(w.employee_id) === String(row.employee_id) && w.date === key)) {
+      creditNote.set(row.id, "— ไม่บวกอัตโนมัติ (กรอกเองไว้แล้ว)");
+    }
+    else if (MAKEUP_SATURDAY_DATES.includes(key)) {
+      const firstId = shown.find(other => String(other.employee_id) === String(row.employee_id) && getDateKey(other.check_in) === key)?.id;
       creditNote.set(row.id, firstId === row.id ? "✓ ระบบบวก +1 ให้อัตโนมัติแล้ว (เรียนชดเชย)" : "✓ นับรวมกับแถวแรกของวันนั้นแล้ว");
     }
   });

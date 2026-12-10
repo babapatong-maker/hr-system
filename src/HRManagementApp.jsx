@@ -5,7 +5,7 @@ import { read as readWorkbook, utils as xlsxUtils, writeFile as writeWorkbookFil
 import { supabase } from "./supabase.js";
 import { cached } from "./queryCache.js";
 import { uploadFileRef, compressImageBlob, signedFileUrl, refFromUrl } from "./fileStore.js";
-import { AcademicCalendarPage, UpcomingCalendarCard } from "./academicCalendar.jsx";
+import { AcademicCalendarPage, UpcomingCalendarCard, MAKEUP_SATURDAY_DATES } from "./academicCalendar.jsx";
 import { RoomBookingPage, ROOM_BOOKING_ROOM, ROOM_BOOKING_ROOMS_ROOM } from "./roomBooking.jsx";
 import { KgShortPlanPage, KG_SHORT_PLAN_ROOM, isKgTeacher, kgTeacherInfo } from "./kgShortPlan.jsx";
 import { MILK_RECORD_TEMPLATE_URL, buildMilkRecord, fillMilkRecordWorkbook, milkRecordPrintHtml, milkClassLine } from "./milkRecordForm.js";
@@ -7451,7 +7451,20 @@ function exemptKgPlanEntries(emp, entries) {
   if (!kg && !waived.size) return entries;
   return (entries || []).filter(entry => !(entry?.type === "deduct" && KG_PLAN_EXEMPT_KEYS.has(entry.category) && (kg || waived.has(entry.date))));
 }
-function computeAutoEntries(teacherId, sources, range, settings) {
+// วันเสาร์เรียนชดเชย: ครูที่ลงเวลาเข้า (ไม่นับแบบไปอบรม ซึ่งได้คะแนนไปอบรมอยู่แล้ว) ได้ "เสียสละเวลาให้กับโรงเรียน" +1 ต่อวัน
+// ไม่บวกซ้ำถ้าผู้บริหารกรอก "เสียสละ" ของครูคนนั้นในวันเดียวกันไว้แล้ว (manualEntries)
+function makeupSaturdayCredits(attendanceRows, manualEntries, range, today) {
+  const manualDates = new Set((manualEntries || []).filter(entry => entry?.category === "sacrifice" && entry.type === "add").map(entry => entry.date));
+  const credited = new Map();
+  (attendanceRows || []).forEach(row => {
+    if (!row.check_in || row.work_activity === "training") return;
+    const key = getDateKey(row.check_in);
+    if (!MAKEUP_SATURDAY_DATES.includes(key) || key < range.start || key > range.end || key > today) return;
+    if (!credited.has(key)) credited.set(key, { date: key, manual: manualDates.has(key), row });
+  });
+  return [...credited.values()];
+}
+function computeAutoEntries(teacherId, sources, range, settings, manualEntries) {
   const id = String(teacherId);
   const today = todayISO();
   const lastDay = shiftDateKey(today, -1) < range.end ? shiftDateKey(today, -1) : range.end;
@@ -7478,6 +7491,10 @@ function computeAutoEntries(teacherId, sources, range, settings) {
     if (!row.check_in || row.work_activity === "training") return;
     const key = getDateKey(row.check_in);
     if (!firstCheckIn.has(key) || row.check_in < firstCheckIn.get(key)) firstCheckIn.set(key, row.check_in);
+  });
+  makeupSaturdayCredits(sources.attendance.filter(row => String(row.employee_id) === id), manualEntries, range, today).forEach(item => {
+    if (item.manual) return;
+    entries.push({ id: `auto-sacrifice-makeup-${item.date}`, auto: true, date: item.date, type: "add", points: 1, category: "sacrifice", reason: `เสียสละเวลาให้กับโรงเรียน (มาเรียนชดเชยวันเสาร์ ${formatThaiDateKey(item.date)}) · ลงเวลา ${fmtTime(item.row.check_in)}` });
   });
   const leaveDays = new Set();
   sources.leaves.filter(row => String(row.employee_id) === id).forEach(row => {
@@ -7555,7 +7572,7 @@ function useMyEvalData(currentUser, enabled = true) {
       else {
         const sources = await loadEval2Sources(range);
         const manual = (store.books?.[`${semKey}:${empId}`]?.entries || []).filter(entry => entry.date >= range.start && entry.date <= range.end);
-        entries = [...computeAutoEntries(empId, sources, range, store.settings), ...manual];
+        entries = [...computeAutoEntries(empId, sources, range, store.settings, manual), ...manual];
       }
       entries = exemptKgPlanEntries(currentUser, entries);
       const month = todayISO().slice(0, 7);
@@ -7621,7 +7638,7 @@ function evalSummary(entries) {
 }
 
 function evalEntryLabel(entry) {
-  if (entry.auto) return EVAL_AUTO_RULES.find(rule => rule.key === entry.category)?.label || "อัตโนมัติ";
+  if (entry.auto) return EVAL_AUTO_RULES.find(rule => rule.key === entry.category)?.label || EVAL_CATEGORIES.find(item => item.key === entry.category)?.label || "อัตโนมัติ";
   return EVAL_CATEGORIES.find(item => item.key === entry.category)?.label || "อื่นๆ";
 }
 
@@ -7730,7 +7747,7 @@ function TeacherDeductPage({ employees, currentUser, initialSelected = "" }) {
     const key = `${semKey}:${emp.id}`;
     const frozen = lock?.teachers?.[emp.id];
     const manual = (store?.books?.[key]?.entries || []).filter(entry => entry.date >= range.start && entry.date <= range.end);
-    const entries = exemptKgPlanEntries(emp, frozen ? frozen.entries : [...computeAutoEntries(emp.id, sources, range, settings), ...manual]);
+    const entries = exemptKgPlanEntries(emp, frozen ? frozen.entries : [...computeAutoEntries(emp.id, sources, range, settings, manual), ...manual]);
     const summary = evalSummary(entries);
     return { emp, entries, ...summary, name: emp.name || "" };
   });
@@ -8432,6 +8449,7 @@ function ExecHolidayAttendance({ employees, currentUser, onOpenEval }) {
   const [to, setTo] = useState(() => todayISO());
   const [rows, setRows] = useState(null);
   const [holidays, setHolidays] = useState([]);
+  const [manualSacrifice, setManualSacrifice] = useState(() => new Set());
   const [error, setError] = useState("");
   const range = mode === "month" ? { start: `${month}-01`, end: shiftDateKey(`${shiftDateKey(`${month}-01`, 32).slice(0, 7)}-01`, -1) } : { start: from, end: to < from ? from : to };
   useEffect(() => {
@@ -8442,6 +8460,10 @@ function ExecHolidayAttendance({ employees, currentUser, onOpenEval }) {
       try {
         const store = await loadEval2Store(currentUser).catch(() => null);
         if (alive) setHolidays(store?.settings?.holidays || []);
+        // เสียสละที่ผู้บริหารกรอกเองไว้แล้ว (ครู|วันที่) — ใช้โชว์ว่าให้คะแนนแล้ว
+        const manual = new Set();
+        Object.values(store?.books || {}).forEach(book => (book?.entries || []).forEach(entry => { if (entry?.category === "sacrifice" && entry.type === "add") manual.add(`${book.teacher_id}|${entry.date}`); }));
+        if (alive) setManualSacrifice(manual);
         const { data, error: err } = await supabase.from("attendance").select("id, employee_id, check_in, check_out, work_activity").gte("check_in", `${range.start}T00:00:00+07:00`).lte("check_in", `${range.end}T23:59:59+07:00`).order("check_in", { ascending: true }).limit(20000);
         if (err) throw err;
         if (alive) setRows(data || []);
@@ -8458,6 +8480,17 @@ function ExecHolidayAttendance({ employees, currentUser, onOpenEval }) {
     return isBangkokWeekend(row.check_in) || holidaySet.has(getDateKey(row.check_in));
   });
   const people = new Set(shown.map(row => String(row.employee_id))).size;
+  // วันเสาร์เรียนชดเชย: ระบบบวก +1 "เสียสละเวลาให้กับโรงเรียน" ให้อัตโนมัติ (ลงเวลาปกติ 1 แถว/วัน) หรือผู้บริหารให้เองไว้แล้ว → ไม่ต้องกดซ้ำ
+  const creditNote = new Map();
+  shown.forEach(row => {
+    const key = getDateKey(row.check_in);
+    const rowKey = `${row.employee_id}|${key}`;
+    if (manualSacrifice.has(rowKey)) creditNote.set(row.id, "✓ ให้คะแนนเสียสละแล้ว");
+    else if (MAKEUP_SATURDAY_DATES.includes(key) && row.work_activity !== "training") {
+      const firstId = shown.find(other => String(other.employee_id) === String(row.employee_id) && getDateKey(other.check_in) === key && other.work_activity !== "training")?.id;
+      creditNote.set(row.id, firstId === row.id ? "✓ ระบบบวก +1 ให้อัตโนมัติแล้ว (เรียนชดเชย)" : "✓ นับรวมกับแถวแรกของวันนั้นแล้ว");
+    }
+  });
   const small = { ...inputStyle, padding: "0.35rem 0.5rem", fontSize: "0.82rem", width: "auto" };
   const cell = { padding: "0.35rem 0.5rem", borderTop: "1px solid #f1f5f9", fontSize: "0.82rem" };
   return (
@@ -8484,12 +8517,12 @@ function ExecHolidayAttendance({ employees, currentUser, onOpenEval }) {
                     <td style={cell}>{fmtDate(row.check_in)}{isHoliday && <span style={{ color: "#b45309", fontSize: "0.7rem" }}> วันหยุด</span>}</td>
                     <td style={cell}>{fmtTime(row.check_in)}</td>
                     <td style={cell}>{row.check_out ? fmtTime(row.check_out) : "-"}</td>
-                    <td style={cell}>{onOpenEval && <button type="button" onClick={() => onOpenEval(emp.id)} style={{ ...btnSecondary, flex: "none", padding: "0.2rem 0.55rem", fontSize: "0.75rem", whiteSpace: "nowrap" }}>+ ให้คะแนนเสียสละ</button>}</td>
+                    <td style={cell}>{creditNote.has(row.id) ? <span style={{ color: "#15803d", fontSize: "0.75rem", fontWeight: 700, whiteSpace: "nowrap" }}>{creditNote.get(row.id)}</span> : onOpenEval && <button type="button" onClick={() => onOpenEval(emp.id)} style={{ ...btnSecondary, flex: "none", padding: "0.2rem 0.55rem", fontSize: "0.75rem", whiteSpace: "nowrap" }}>+ ให้คะแนนเสียสละ</button>}</td>
                   </tr>);
               })}</tbody>
             </table></div>
           )}
-          <div style={{ color: "#94a3b8", fontSize: "0.75rem" }}>ปุ่ม "+ ให้คะแนนเสียสละ" จะเปิดหน้าประเมินของครูคนนั้น ให้เลือกหัวข้อ "เสียสละเวลาให้กับโรงเรียน" (+1) แล้วบันทึกเอง ระบบไม่บวกให้อัตโนมัติ</div>
+          <div style={{ color: "#94a3b8", fontSize: "0.75rem" }}>ปุ่ม "+ ให้คะแนนเสียสละ" จะเปิดหน้าประเมินของครูคนนั้น ให้เลือกหัวข้อ "เสียสละเวลาให้กับโรงเรียน" (+1) แล้วบันทึกเอง วันเสาร์เรียนชดเชยระบบบวก +1 ให้อัตโนมัติแล้ว (ไม่ต้องกดซ้ำ) วันหยุดอื่นยังต้องบันทึกเอง</div>
         </div>
       )}
     </ExecSection>
@@ -8538,7 +8571,7 @@ function ExecutiveDashboard({ employees, leaves, settings, currentUser, onOpenEv
       const rows = people.filter(emp => isEvalSubject(emp, sources)).map(emp => {
         const frozen = lock?.teachers?.[emp.id];
         const manual = (store.books?.[`${semKey}:${emp.id}`]?.entries || []).filter(entry => entry.date >= range.start && entry.date <= range.end);
-        const entries = exemptKgPlanEntries(emp, frozen ? frozen.entries : [...computeAutoEntries(emp.id, sources, range, store.settings), ...manual]);
+        const entries = exemptKgPlanEntries(emp, frozen ? frozen.entries : [...computeAutoEntries(emp.id, sources, range, store.settings, manual), ...manual]);
         return { emp, ...evalSummary(entries) };
       }).sort((a, b) => a.score - b.score || String(a.emp.name).localeCompare(String(b.emp.name), "th"));
       setEvalRows(rows);

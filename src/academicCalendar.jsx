@@ -63,6 +63,11 @@ const TH_DAYS = ["อาทิตย์", "จันทร์", "อังคา
 const HEAD_BG = ["#fde047", "#a3e635", "#f9a8d4", "#7dd3fc", "#fbbf24", "#fbbf24"];
 const COLORS = { red: "#dc2626", blue: "#2563eb" };
 
+// วันเสาร์เรียนชดเชย (ชื่อกิจกรรมขึ้นต้นด้วย "เรียนชดเชย") — ใช้คิดคะแนน "เสียสละเวลาให้กับโรงเรียน" อัตโนมัติในประเมินครู
+export const MAKEUP_SATURDAY_DATES = ACADEMIC_CALENDAR_2_2569
+  .filter(item => String(item.title || "").trim().startsWith("เรียนชดเชย"))
+  .map(item => item.date);
+
 export function monthLabel(key) {
   const [y, m] = key.split("-").map(Number);
   return `${TH_MONTHS[m - 1]} ${y + 543}`;

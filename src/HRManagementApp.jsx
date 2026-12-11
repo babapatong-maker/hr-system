@@ -2220,6 +2220,8 @@ function PostNoteMissingWarning({ currentUser, onOpenAcademic }) {
       try {
         const { data, error } = await supabase.from("teaching_schedule").select("id, employee_id, period, subject, created_at").eq("class_room", SUPERVISION_SCHEDULE_ROOM).eq("day_of_week", 0).eq("employee_id", id).gte("period", weekPeriodKey(mondayOf(start))).lte("period", weekPeriodKey(mondayOf(end)));
         if (error || !alive) return;
+        const { data: leaveRows } = await supabase.from("leaves").select("start_date, end_date, duration_type").eq("employee_id", id).eq("status", "approved").lte("start_date", end).gte("end_date", start);
+        const leaveExemption = buildPostNoteLeaveExemption(leaveRows || []);
         const latest = new Map();
         (data || []).forEach(row => { const cur = latest.get(row.period); if (!cur || String(row.created_at || "") > String(cur.created_at || "")) latest.set(row.period, row); });
         const out = [];
@@ -2229,7 +2231,7 @@ function PostNoteMissingWarning({ currentUser, onOpenAcademic }) {
             const d = String(period.teach_date || "").slice(0, 10);
             if (period.free || isOffsitePeriod(period) || !periodHasDetail(period) || d < start || d > end) return;
             const dow = new Date(`${d}T12:00:00+07:00`).getDay();
-            if (dow === 0 || dow === 6 || POST_NOTE_WAIVED_DATES.includes(d) || EVAL_BUILTIN_HOLIDAYS.includes(d)) return;
+            if (dow === 0 || dow === 6 || POST_NOTE_WAIVED_DATES.includes(d) || EVAL_BUILTIN_HOLIDAYS.includes(d) || isPostNoteLeaveExempt(leaveExemption, d, period.period_no)) return;
             if (!postNoteHasData(period.post_note)) out.push({ date: d, no: period.period_no, subject: period.subject });
           });
         });
@@ -7150,10 +7152,32 @@ const EVAL_CATEGORIES = [
 const evalPointOptions = key => EVAL_CATEGORIES.find(item => item.key === key)?.options || EVAL_POINT_OPTIONS;
 // วันที่ยังไม่เริ่มสอนจริง ไม่หักคะแนนบันทึกหลังสอน
 const POST_NOTE_WAIVED_DATES = ["2026-11-02"];
+// วันลาที่อนุมัติ: ไม่ต้องบันทึกหลังสอน/ไม่หักคะแนน (ลาเต็มวัน/หลายวัน = ทั้งวัน · ลาครึ่งวัน = เฉพาะคาบในช่วงที่ลา คาบ 1-4 เช้า คาบ 5 ขึ้นไป บ่าย)
+function buildPostNoteLeaveExemption(leaveRows) {
+  const full = new Set();
+  const half = new Map();
+  (leaveRows || []).forEach(row => {
+    if (!row?.start_date) return;
+    const end = row.end_date && row.end_date >= row.start_date ? row.end_date : row.start_date;
+    const kind = row.duration_type === "ครึ่งวันเช้า" ? "am" : row.duration_type === "ครึ่งวันบ่าย" ? "pm" : "";
+    let cursor = row.start_date;
+    let guard = 0;
+    while (cursor <= end && guard < 200) {
+      if (kind) { if (!half.has(cursor)) half.set(cursor, new Set()); half.get(cursor).add(kind); } else full.add(cursor);
+      cursor = shiftDateKey(cursor, 1); guard += 1;
+    }
+  });
+  return { full, half };
+}
+function isPostNoteLeaveExempt(exemption, date, periodNo) {
+  if (!exemption) return false;
+  const day = String(date || "").slice(0, 10);
+  return exemption.full.has(day) || (exemption.half.get(day)?.has(Number(periodNo) <= 4 ? "am" : "pm") ?? false);
+}
 // วันหยุดราชการที่กำหนดไว้ในโค้ด: ไม่หักคะแนนอัตโนมัติทุกหมวดของวันนั้น (ไม่ลงเวลา/สาย/เช็คชื่อ/บันทึกหลังสอน)
 // รวมกับวันหยุดที่ตั้งไว้ในหน้าตั้งค่าหักคะแนนเสมอ (ลบออกจากหน้าตั้งค่าไม่ได้)
-// 7 ธ.ค. 2569 = หยุดชดเชยวันพ่อ · 10 ธ.ค. 2569 = วันรัฐธรรมนูญ
-const EVAL_BUILTIN_HOLIDAYS = ["2026-12-07", "2026-12-10"];
+// 7 ธ.ค. 2569 = หยุดชดเชยวันพ่อ · 10 ธ.ค. 2569 = วันรัฐธรรมนูญ · 16 ธ.ค. = หยุดกรณีพิเศษ · 31 ธ.ค. = วันสิ้นปี · 1 ม.ค. 2570 = วันขึ้นปีใหม่ · 22 ก.พ. 2570 = หยุดชดเชยวันมาฆบูชา (ตามปฏิทินการศึกษา)
+const EVAL_BUILTIN_HOLIDAYS = ["2026-12-07", "2026-12-10", "2026-12-16", "2026-12-31", "2027-01-01", "2027-02-22"];
 const EVAL_AUTO_RULES = [
   { key: "late_checkin", label: "ลงเวลาสาย", points: 0.5 },
   { key: "no_checkin", label: "ไม่ลงเวลาเข้า (วันทำงาน ไม่นับวันลาที่อนุมัติ)", points: 1 },
@@ -7537,8 +7561,12 @@ function computeAutoEntries(teacherId, sources, range, settings, manualEntries) 
       if (!period.free && !isOffsitePeriod(period) && periodHasDetail(period) && period.teach_date >= range.start && period.teach_date <= lastDay) taught.push(period);
     });
   }
+  const postLeaveExemption = buildPostNoteLeaveExemption(sources.leaves.filter(row => String(row.employee_id) === id));
   taught.forEach(period => {
-    if (!postNoteHasData(period.post_note) && !POST_NOTE_WAIVED_DATES.includes(String(period.teach_date || "").slice(0, 10)) && !(settings.holidays || []).includes(String(period.teach_date || "").slice(0, 10))) add("post_missing", period.teach_date, `ไม่มีบันทึกหลังสอน วันที่ ${formatThaiDateKey(period.teach_date)} คาบที่ ${period.period_no}${period.subject ? ` (${period.subject})` : ""}`);
+    const noteDate = String(period.teach_date || "").slice(0, 10);
+    // วันหยุด (ราชการ/โรงเรียน/ที่ตั้งไว้ในหน้าตั้งค่า) และวันที่ลาอนุมัติ ไม่หักบันทึกหลังสอน
+    const onLeave = isPostNoteLeaveExempt(postLeaveExemption, noteDate, period.period_no);
+    if (!postNoteHasData(period.post_note) && !onLeave && !POST_NOTE_WAIVED_DATES.includes(noteDate) && !EVAL_BUILTIN_HOLIDAYS.includes(noteDate) && !(settings.holidays || []).includes(noteDate)) add("post_missing", period.teach_date, `ไม่มีบันทึกหลังสอน วันที่ ${formatThaiDateKey(period.teach_date)} คาบที่ ${period.period_no}${period.subject ? ` (${period.subject})` : ""}`);
   });
   // เช็คชื่อนักเรียน: เฉพาะครูที่มีรายชื่อนักเรียน
   const rollRow = sources.rolls.find(row => String(row.employee_id) === id);
